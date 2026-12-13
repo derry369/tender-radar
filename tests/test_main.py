@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
+import httpx
 
 import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -57,7 +58,7 @@ def test_combined_opportunity_pipeline_deduplicates_and_preserves_source(monkeyp
     assert result["results"][0]["source"] == "Find a Tender"
     assert "find-tender.service.gov.uk/Notice/fts-release" in result["results"][0]["url"]
     assert isinstance(result["source_url"], dict)
-    assert result["stored_record_count"] == 2
+    assert result["stored_record_count"] == 0
     assert result["results"][0]["duplicate_match_method"] == "shared_ocid"
     assert len(result["results"][0]["source_links"]) == 2
 
@@ -195,9 +196,40 @@ def test_scheduled_ingest_alerts_only_first_sighting(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_send_alert_email", lambda record, to: deliveries.append(record["id"]))
     first = asyncio.run(main.run_ingest_once())
     second = asyncio.run(main.run_ingest_once())
-    assert first["alerts"] == {"matched": 1, "sent": 1, "failed": 0}
+    assert first["alerts"] == {"matched": 0, "sent": 0, "failed": 0, "baseline": True}
     assert second["alerts"] == {"matched": 0, "sent": 0, "failed": 0}
-    assert deliveries == ["new-cleaning-release"]
+    assert deliveries == []
+
+
+def test_scheduled_ingest_suppresses_initial_backlog_then_alerts_new_notice(monkeypatch, tmp_path):
+    monkeypatch.setattr(main.storage, "DB_PATH", tmp_path / "baseline-alert.sqlite3")
+    monkeypatch.setattr(main, "ALERTS_ENABLED", True)
+    monkeypatch.setattr(main, "ALERT_FROM", "tenders@example.test")
+    monkeypatch.setattr(main, "ALERT_TO", "")
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    async def run_inline(function, *args):
+        return function(*args)
+    monkeypatch.setattr(main.asyncio, "to_thread", run_inline)
+    main.storage.save_profile({"id": "profile-1", "name": "Cleaning", "services": ["cleaning"],
+        "keywords": "", "location": "", "geography": "any", "buyer_geography": "any",
+        "days": 30, "email": "recipient@example.test", "email_alerts": True,
+        "minimum_score": 60, "min_value": None, "max_value": None})
+    first_release = release("baseline-process", "baseline-release")
+    later_release = release("new-process", "new-release")
+    feeds = [[first_release], [first_release, later_release]]
+    async def fts_fetch(force=False):
+        return feeds.pop(0)
+    async def cf_fetch(force=False):
+        return []
+    monkeypatch.setattr(main, "fetch_releases", fts_fetch)
+    monkeypatch.setattr(main, "fetch_contracts_finder", cf_fetch)
+    deliveries = []
+    monkeypatch.setattr(main, "_send_alert_email", lambda record, to: deliveries.append(record["id"]))
+    first = asyncio.run(main.run_ingest_once())
+    second = asyncio.run(main.run_ingest_once())
+    assert first["alerts"]["baseline"] is True
+    assert second["alerts"] == {"matched": 1, "sent": 1, "failed": 0}
+    assert deliveries == ["new-release"]
 
 
 def test_scheduled_ingest_retries_failed_email_delivery(monkeypatch, tmp_path):
@@ -206,6 +238,7 @@ def test_scheduled_ingest_retries_failed_email_delivery(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "ALERT_FROM", "tenders@example.test")
     monkeypatch.setattr(main, "ALERT_TO", "")
     monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    main.storage.set_state("alerts_baseline_complete", "true")
     async def run_inline(function, *args):
         return function(*args)
     monkeypatch.setattr(main.asyncio, "to_thread", run_inline)
@@ -361,6 +394,45 @@ def test_buyer_location_uses_party_address_when_buyer_object_has_only_id_and_nam
 ])
 def test_buyer_geography_classifies_uk_regions_without_guessing_mixed_or_generic_codes(address, expected):
     assert main.classify_buyer_location(address) == expected
+
+
+def test_authentication_and_profile_ownership(monkeypatch, tmp_path):
+    monkeypatch.setattr(main.storage, "DB_PATH", tmp_path / "auth.sqlite3")
+    monkeypatch.setattr(main, "SCHEDULED_INGEST_ENABLED", False)
+    monkeypatch.delenv("REGISTRATION_INVITE_CODE", raising=False)
+    main.storage.save_profile({"id": "legacy-profile", "name": "Local profile", "services": ["cleaning"],
+        "keywords": "", "location": "", "geography": "any", "buyer_geography": "any",
+        "days": 30, "email": "", "email_alerts": False, "minimum_score": 60,
+        "min_value": None, "max_value": None})
+    async def scenario():
+        main.storage.init_db()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://test") as client:
+            assert (await client.get("/api/health")).status_code == 200
+            assert (await client.get("/api/profiles")).status_code == 401
+            alice = await client.post("/api/auth/register", json={"email": "ALICE@example.test",
+                "password": "correct horse battery staple", "invite_code": ""})
+            assert alice.status_code == 201
+            assert alice.json()["user"]["email"] == "alice@example.test"
+            assert client.cookies.get(main.SESSION_COOKIE_NAME)
+            profiles = (await client.get("/api/profiles")).json()["profiles"]
+            assert [profile["id"] for profile in profiles] == ["legacy-profile"]
+            created = await client.post("/api/profiles", json={"name": "Alice private profile",
+                "services": ["cleaning"], "email_alerts": False})
+            assert created.status_code == 201
+            alice_profile_id = created.json()["id"]
+
+            monkeypatch.setenv("REGISTRATION_INVITE_CODE", "deployment-invite")
+            rejected = await client.post("/api/auth/register", json={"email": "bob@example.test",
+                "password": "another secure password", "invite_code": ""})
+            assert rejected.status_code == 403
+            bob = await client.post("/api/auth/register", json={"email": "bob@example.test",
+                "password": "another secure password", "invite_code": "deployment-invite"})
+            assert bob.status_code == 201
+            assert (await client.get("/api/profiles")).json()["profiles"] == []
+            assert (await client.delete(f"/api/profiles/{alice_profile_id}")).status_code == 404
+            assert (await client.post("/api/auth/logout")).json() == {"signed_out": True}
+            assert (await client.get("/api/profiles")).status_code == 401
+    asyncio.run(scenario())
 
 
 def test_camden_and_islington_buyer_name_inference():

@@ -2,7 +2,7 @@ services:
   tender-radar:
     build: .
     ports:
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
     volumes:
       - tender-radar-data:/data
     environment:
@@ -20,6 +20,10 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+      APP_ENV: ${APP_ENV:-development}
+      REGISTRATION_INVITE_CODE: ${REGISTRATION_INVITE_CODE:-}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-14}
     restart: unless-stopped
 
 volumes:

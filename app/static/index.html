@@ -6,8 +6,22 @@
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-<header class="topbar"><div class="brand"><span class="brand-mark">TR</span><span>Tender Radar</span></div><span class="beta">PRIVATE BETA · MVP</span></header>
-<main>
+<section id="auth-gate" class="auth-gate" hidden>
+ <div class="auth-card"><div class="brand"><span class="brand-mark">TR</span><span>Tender Radar</span></div>
+  <div class="section-label">PRIVATE BETA</div><h1 id="auth-title">Sign in</h1>
+  <p class="muted">Sign in to access your saved search profiles and alerts.</p>
+  <form id="auth-form">
+   <label class="field-label" for="auth-email">Email</label><input id="auth-email" class="text-input" type="email" autocomplete="username" required>
+   <label class="field-label" for="auth-password">Password</label><input id="auth-password" class="text-input" type="password" autocomplete="current-password" minlength="12" required>
+   <div id="invite-field" hidden><label class="field-label" for="auth-invite">Invitation code</label><input id="auth-invite" class="text-input" autocomplete="off"></div>
+   <button id="auth-submit" class="primary" type="submit">Sign in <span>→</span></button>
+  </form>
+  <button id="auth-toggle" class="quiet" type="button">Create the first account</button>
+  <div id="auth-status" class="muted" role="status"></div>
+ </div>
+</section>
+<main hidden>
+<header class="topbar"><div class="brand"><span class="brand-mark">TR</span><span>Tender Radar</span></div><div class="account-menu"><span id="account-email"></span><button id="sign-out" class="outline" type="button">Sign out</button></div></header>
 <section class="hero">
  <div class="eyebrow">PUBLIC CONTRACT OPPORTUNITIES, FILTERED FOR YOUR BUSINESS</div>
  <h1>Find the work<br><em>worth bidding for.</em></h1>

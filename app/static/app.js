@@ -1,5 +1,6 @@
 const $ = s => document.querySelector(s);
 let loadedProfileId = "";
+let authMode = "login";
 const money = (v,c) => v == null ? "Value not stated" : new Intl.NumberFormat("en-GB",{style:"currency",currency:c||"GBP",maximumFractionDigits:0}).format(Number(v));
 function selectedServices(){return [...document.querySelectorAll('input[name="service"]:checked')].map(x=>x.value).join(",")}
 function params(){const p=new URLSearchParams({services:selectedServices(),keywords:$("#keywords").value,location:$("#location").value,geography:$("#geography").value,buyer_geography:$("#buyer-geography").value,days:$("#days").value});return p}
@@ -86,9 +87,33 @@ $("#profile-load").addEventListener("click",loadProfile);
 $("#profile-new").addEventListener("click",newProfile);
 $("#profile-delete").addEventListener("click",deleteProfile);
 $("#profile-select").addEventListener("change",()=>{loadedProfileId="";$("#profile-status").textContent=$("#profile-select").value?"Select Load to apply this profile.":"New profile."});
-refreshProfiles();
+ function renderAuthMode(){
+  const registering=authMode==="register";
+  $("#auth-title").textContent=registering?"Create account":"Sign in";
+  $("#auth-submit").innerHTML=registering?'Create account <span>→</span>':'Sign in <span>→</span>';
+  $("#auth-toggle").textContent=registering?"Back to sign in":"Create the first account / use an invitation";
+  $("#invite-field").hidden=!registering;
+  $("#auth-password").autocomplete=registering?"new-password":"current-password";
+ }
+function enterApp(user){
+ $("#auth-gate").hidden=true;document.querySelector("main").hidden=false;
+ $("#account-email").textContent=user.email;
+ refreshProfiles();load();loadChanges();
+}
+async function initializeAuth(){
+ try{const response=await fetch("/api/auth/session");if(response.ok){const data=await response.json();enterApp(data.user);return}}
+ catch(e){$("#auth-status").textContent="Tender Radar is temporarily unavailable."}
+ $("#auth-gate").hidden=false;document.querySelector("main").hidden=true;renderAuthMode();
+}
+$("#auth-toggle").addEventListener("click",()=>{authMode=authMode==="login"?"register":"login";$("#auth-status").textContent="";renderAuthMode()});
+$("#auth-form").addEventListener("submit",async event=>{
+ event.preventDefault();const status=$("#auth-status");status.textContent=authMode==="register"?"Creating account…":"Signing in…";
+ const payload={email:$("#auth-email").value.trim(),password:$("#auth-password").value,invite_code:$("#auth-invite").value};
+ try{const response=await fetch("/api/auth/"+(authMode==="register"?"register":"login"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});const data=await response.json();if(!response.ok)throw new Error(data.detail||"Authentication failed");$("#auth-password").value="";enterApp(data.user)}
+ catch(e){status.textContent=e.message}
+});
+$("#sign-out").addEventListener("click",async()=>{try{await fetch("/api/auth/logout",{method:"POST"})}finally{document.querySelector("main").hidden=true;$("#auth-gate").hidden=false;$("#auth-password").value="";$("#auth-status").textContent="You have signed out.";authMode="login";renderAuthMode()}});
 $("#search").addEventListener("click",()=>load());
 $("#refresh").addEventListener("click",()=>load(true));
 $("#reset").addEventListener("click",()=>{document.querySelectorAll('input[name="service"]').forEach(x=>x.checked=["cleaning","grounds","building","facilities"].includes(x.value));$("#keywords").value="";$("#location").value="";$("#geography").value="any";$("#buyer-geography").value="any";$("#days").value="30";load()});
-load();
-loadChanges();
+initializeAuth();

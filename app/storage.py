@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 import os
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,30 @@ def _connect(path: str | Path | None = None) -> sqlite3.Connection:
 def init_db(path: str | Path | None = None) -> None:
     with _connect(path) as db:
         db.execute("PRAGMA journal_mode=WAL")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        db.execute("CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at)")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
         db.execute("""
             CREATE TABLE IF NOT EXISTS tender_records (
                 record_key TEXT PRIMARY KEY,
@@ -101,12 +125,16 @@ def init_db(path: str | Path | None = None) -> None:
         db.execute("""
             CREATE TABLE IF NOT EXISTS search_profiles (
                 id TEXT PRIMARY KEY,
+                owner_id TEXT REFERENCES users(id) ON DELETE CASCADE,
                 name TEXT NOT NULL,
                 profile_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
         """)
+        profile_columns = {row["name"] for row in db.execute("PRAGMA table_info(search_profiles)")}
+        if "owner_id" not in profile_columns:
+            db.execute("ALTER TABLE search_profiles ADD COLUMN owner_id TEXT REFERENCES users(id) ON DELETE CASCADE")
         ingest_columns = {row["name"] for row in db.execute("PRAGMA table_info(ingest_runs)")}
         if "changes_detected" not in ingest_columns:
             db.execute("ALTER TABLE ingest_runs ADD COLUMN changes_detected INTEGER NOT NULL DEFAULT 0")
@@ -183,22 +211,22 @@ def store_records(records: list[dict[str, Any]], path: str | Path | None = None,
 
 
 def claim_alert(record: dict[str, Any], recipient: str, path: str | Path | None = None) -> bool:
-    """Reserve an alert once; failed sends can be retried on a later ingest."""
+    """Atomically reserve a send; failed or stale in-progress sends can retry."""
     init_db(path)
-    now = _now()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    stale_before = (now_dt - timedelta(minutes=10)).isoformat()
     key = _record_key(record)
     with _connect(path) as db:
-        row = db.execute("SELECT status FROM alert_deliveries WHERE record_key=? AND recipient=?",
-                         (key, recipient)).fetchone()
-        if row and row["status"] in {"sending", "sent"}:
-            return False
-        db.execute("""
+        cursor = db.execute("""
             INSERT INTO alert_deliveries (record_key, recipient, status, attempts, created_at, updated_at)
             VALUES (?, ?, 'sending', 1, ?, ?)
             ON CONFLICT(record_key, recipient) DO UPDATE SET status='sending', attempts=attempts+1,
                 last_error=NULL, updated_at=excluded.updated_at
-        """, (key, recipient, now, now))
-    return True
+            WHERE alert_deliveries.status='failed'
+               OR (alert_deliveries.status='sending' AND alert_deliveries.updated_at < ?)
+        """, (key, recipient, now, now, stale_before))
+    return cursor.rowcount == 1
 
 
 def finish_alert(record: dict[str, Any], recipient: str, *, error: str | None = None,
@@ -216,34 +244,120 @@ def alert_stats(path: str | Path | None = None) -> dict[str, int]:
             "SELECT status, COUNT(*) AS total FROM alert_deliveries GROUP BY status")}
 
 
-def failed_alert_records(path: str | Path | None = None) -> list[dict[str, Any]]:
-    """Return persisted notices with failed deliveries for scheduler retry."""
+def create_user(user_id: str, email: str, password_hash: str,
+                path: str | Path | None = None) -> dict[str, Any]:
+    """Create an account; the first account adopts pre-auth local profiles."""
+    init_db(path)
+    now = _now()
+    with _connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing_users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        db.execute("INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                   (user_id, email.strip().lower(), password_hash, now))
+        if existing_users == 0:
+            db.execute("UPDATE search_profiles SET owner_id=? WHERE owner_id IS NULL", (user_id,))
+        return {"id": user_id, "email": email.strip().lower(), "created_at": now}
+
+
+def user_count(path: str | Path | None = None) -> int:
+    init_db(path)
+    with _connect(path) as db:
+        return int(db.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+
+
+def get_user_by_email(email: str, path: str | Path | None = None) -> dict[str, Any] | None:
+    init_db(path)
+    with _connect(path) as db:
+        row = db.execute("SELECT * FROM users WHERE email=? COLLATE NOCASE", (email.strip(),)).fetchone()
+    return dict(row) if row else None
+
+
+def create_session(token_hash: str, user_id: str, expires_at: str,
+                   path: str | Path | None = None) -> None:
+    init_db(path)
+    with _connect(path) as db:
+        db.execute("INSERT INTO auth_sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                   (token_hash, user_id, expires_at, _now()))
+
+
+def get_session_user(token_hash: str, path: str | Path | None = None) -> dict[str, Any] | None:
+    init_db(path)
+    with _connect(path) as db:
+        row = db.execute("""
+            SELECT u.id, u.email FROM auth_sessions s JOIN users u ON u.id=s.user_id
+            WHERE s.token_hash=? AND s.expires_at>?
+        """, (token_hash, _now())).fetchone()
+    return dict(row) if row else None
+
+
+def delete_session(token_hash: str, path: str | Path | None = None) -> None:
+    init_db(path)
+    with _connect(path) as db:
+        db.execute("DELETE FROM auth_sessions WHERE token_hash=?", (token_hash,))
+
+
+def purge_expired_sessions(path: str | Path | None = None) -> int:
+    init_db(path)
+    with _connect(path) as db:
+        cursor = db.execute("DELETE FROM auth_sessions WHERE expires_at<=?", (_now(),))
+        return cursor.rowcount
+
+
+def failed_alert_deliveries(path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return each failed notice/recipient pair for targeted scheduler retry."""
     init_db(path)
     with _connect(path) as db:
         rows = db.execute("""
-            SELECT DISTINCT r.normalized_json
+            SELECT DISTINCT r.normalized_json, a.recipient
             FROM alert_deliveries a JOIN tender_records r USING(record_key)
             WHERE a.status='failed'
             ORDER BY r.title
         """).fetchall()
-    return [json.loads(row["normalized_json"]) for row in rows]
+    return [{"record": json.loads(row["normalized_json"]), "recipient": row["recipient"]}
+            for row in rows]
 
 
-def list_profiles(path: str | Path | None = None) -> list[dict[str, Any]]:
+def get_state(key: str, path: str | Path | None = None) -> str | None:
     init_db(path)
     with _connect(path) as db:
-        rows = db.execute("SELECT profile_json FROM search_profiles ORDER BY name COLLATE NOCASE").fetchall()
+        row = db.execute("SELECT value FROM app_state WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_state(key: str, value: str, path: str | Path | None = None) -> None:
+    init_db(path)
+    with _connect(path) as db:
+        db.execute("""
+            INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+        """, (key, value, _now()))
+
+
+def list_profiles(path: str | Path | None = None, owner_id: str | None = None) -> list[dict[str, Any]]:
+    init_db(path)
+    with _connect(path) as db:
+        if owner_id is None:
+            rows = db.execute("SELECT profile_json FROM search_profiles ORDER BY name COLLATE NOCASE").fetchall()
+        else:
+            rows = db.execute("SELECT profile_json FROM search_profiles WHERE owner_id=? ORDER BY name COLLATE NOCASE",
+                              (owner_id,)).fetchall()
     return [json.loads(row["profile_json"]) for row in rows]
 
 
-def get_profile(profile_id: str, path: str | Path | None = None) -> dict[str, Any] | None:
+def get_profile(profile_id: str, path: str | Path | None = None,
+                owner_id: str | None = None) -> dict[str, Any] | None:
     init_db(path)
     with _connect(path) as db:
-        row = db.execute("SELECT profile_json FROM search_profiles WHERE id=?", (profile_id,)).fetchone()
+        if owner_id is None:
+            row = db.execute("SELECT profile_json FROM search_profiles WHERE id=?", (profile_id,)).fetchone()
+        else:
+            row = db.execute("SELECT profile_json FROM search_profiles WHERE id=? AND owner_id=?",
+                             (profile_id, owner_id)).fetchone()
     return json.loads(row["profile_json"]) if row else None
 
 
-def save_profile(profile: dict[str, Any], path: str | Path | None = None) -> dict[str, Any]:
+def save_profile(profile: dict[str, Any], path: str | Path | None = None,
+                 owner_id: str | None = None) -> dict[str, Any]:
     init_db(path)
     now = _now()
     with _connect(path) as db:
@@ -251,19 +365,23 @@ def save_profile(profile: dict[str, Any], path: str | Path | None = None) -> dic
         profile["created_at"] = existing["created_at"] if existing else now
         profile["updated_at"] = now
         db.execute("""
-            INSERT INTO search_profiles (id, name, profile_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET name=excluded.name, profile_json=excluded.profile_json,
+            INSERT INTO search_profiles (id, owner_id, name, profile_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET owner_id=excluded.owner_id, name=excluded.name, profile_json=excluded.profile_json,
                 updated_at=excluded.updated_at
-        """, (profile["id"], profile["name"], json.dumps(profile, ensure_ascii=False, sort_keys=True),
+        """, (profile["id"], owner_id, profile["name"], json.dumps(profile, ensure_ascii=False, sort_keys=True),
               profile["created_at"], profile["updated_at"]))
     return profile
 
 
-def delete_profile(profile_id: str, path: str | Path | None = None) -> bool:
+def delete_profile(profile_id: str, path: str | Path | None = None,
+                   owner_id: str | None = None) -> bool:
     init_db(path)
     with _connect(path) as db:
-        cursor = db.execute("DELETE FROM search_profiles WHERE id=?", (profile_id,))
+        if owner_id is None:
+            cursor = db.execute("DELETE FROM search_profiles WHERE id=?", (profile_id,))
+        else:
+            cursor = db.execute("DELETE FROM search_profiles WHERE id=? AND owner_id=?", (profile_id, owner_id))
     return cursor.rowcount > 0
 
 

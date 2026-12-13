@@ -1,5 +1,6 @@
 from __future__ import annotations
-import csv, io, os, re, time, smtplib, ssl
+import csv, io, os, re, time, smtplib, ssl, base64, hashlib, hmac, secrets
+import sqlite3
 import asyncio
 import logging
 from email.message import EmailMessage
@@ -7,11 +8,10 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, validator
 from uuid import uuid4
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 from urllib.parse import urlparse, urljoin
@@ -25,6 +25,48 @@ ALERT_TO = os.getenv("ALERT_EMAIL_TO", "").strip()
 ALERT_FROM = os.getenv("SMTP_FROM", os.getenv("SMTP_USER", "")).strip()
 ALERT_SERVICES = [x.strip().lower() for x in os.getenv("ALERT_SERVICES", "cleaning,grounds,building,facilities").split(",") if x.strip()]
 ALERT_MIN_SCORE = max(0, min(100, int(os.getenv("ALERT_MIN_SCORE", "60"))))
+SESSION_TTL_DAYS = max(1, min(90, int(os.getenv("SESSION_TTL_DAYS", "14"))))
+SESSION_COOKIE_SECURE = os.getenv("SESSION_COOKIE_SECURE", "false").lower() in {"1", "true", "yes", "on"}
+SESSION_COOKIE_NAME = "tender_radar_session"
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+def _password_digest(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    derived = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return "scrypt$" + base64.urlsafe_b64encode(salt).decode() + "$" + base64.urlsafe_b64encode(derived).decode()
+
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        algorithm, salt_text, digest_text = stored.split("$", 2)
+        if algorithm != "scrypt":
+            return False
+        salt = base64.urlsafe_b64decode(salt_text.encode())
+        expected = base64.urlsafe_b64decode(digest_text.encode())
+        actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=len(expected))
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+def _set_session(response: Response, user_id: str) -> None:
+    token = secrets.token_urlsafe(32)
+    expires = datetime.now(timezone.utc) + timedelta(days=SESSION_TTL_DAYS)
+    storage.create_session(_token_digest(token), user_id, expires.isoformat())
+    response.set_cookie(SESSION_COOKIE_NAME, token, max_age=SESSION_TTL_DAYS * 86400,
+                        httponly=True, secure=SESSION_COOKIE_SECURE, samesite="strict", path="/")
+
+class AuthInput(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=12, max_length=256)
+    invite_code: str = Field(default="", max_length=200)
+
+    @validator("email")
+    def normalize_email(cls, value):
+        value = value.strip().lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+            raise ValueError("Enter a valid email address")
+        return value
 
 def alert_configuration_status() -> dict[str, Any]:
     required = ("SMTP_HOST", "SMTP_FROM or SMTP_USER")
@@ -61,7 +103,10 @@ def _send_alert_email(record: dict[str, Any], recipient: str) -> None:
             client.login(username, password or "")
         client.send_message(message)
 
-async def send_new_opportunity_alerts(records: list[dict[str, Any]]) -> dict[str, int]:
+async def send_new_opportunity_alerts(
+    records: list[dict[str, Any]],
+    retry_deliveries: list[dict[str, Any]] | None = None,
+) -> dict[str, int]:
     status = alert_configuration_status()
     result = {"matched": 0, "sent": 0, "failed": 0}
     if not status["configured"]:
@@ -75,6 +120,7 @@ async def send_new_opportunity_alerts(records: list[dict[str, Any]]) -> dict[str
                      "services": ALERT_SERVICES, "keywords": "", "days": 30,
                      "geography": "any", "buyer_geography": "any", "location": "",
                      "minimum_score": ALERT_MIN_SCORE, "min_value": None, "max_value": None}]
+    retry_deliveries = retry_deliveries or []
     for profile in profiles:
         alerted_opportunities: set[str] = set()
         services = profile.get("services") or []
@@ -86,7 +132,11 @@ async def send_new_opportunity_alerts(records: list[dict[str, Any]]) -> dict[str
             cpv_prefixes.extend(SERVICE_CPV_PREFIXES.get(key, ()))
         terms.extend([word.strip() for word in str(profile.get("keywords") or "").split(",") if word.strip()])
         terms = list(dict.fromkeys(terms))
-        for source_record in records:
+        recipient = profile["email"]
+        candidates = {storage.record_key(record): record for record in records}
+        candidates.update({storage.record_key(delivery["record"]): delivery["record"]
+                           for delivery in retry_deliveries if delivery["recipient"].casefold() == recipient.casefold()})
+        for source_record in candidates.values():
             item = dict(source_record)
             add_buyer_geography(item)
             if item.get("is_cancelled") or not score_and_match(item, terms, service_terms, cpv_prefixes):
@@ -126,7 +176,6 @@ async def send_new_opportunity_alerts(records: list[dict[str, Any]]) -> dict[str
                 continue
             alerted_opportunities.add(opportunity_id)
             result["matched"] += 1
-            recipient = profile["email"]
             if not storage.claim_alert(item, recipient):
                 continue
             try:
@@ -151,6 +200,11 @@ async def scheduled_ingest_loop():
 
 @asynccontextmanager
 async def lifespan(_app):
+    if os.getenv("APP_ENV", "development").lower() in {"production", "prod"}:
+        if not SESSION_COOKIE_SECURE:
+            raise RuntimeError("SESSION_COOKIE_SECURE must be true in production")
+        if not os.getenv("REGISTRATION_INVITE_CODE", "").strip():
+            raise RuntimeError("REGISTRATION_INVITE_CODE must be set in production")
     storage.init_db()
     task = asyncio.create_task(scheduled_ingest_loop()) if SCHEDULED_INGEST_ENABLED else None
     yield
@@ -161,8 +215,18 @@ async def lifespan(_app):
 
 app = FastAPI(title="Tender Radar", version="0.1.0",
               description="A focused tender discovery tool using official UK procurement notices.",
-              lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+              lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+@app.middleware("http")
+async def require_authenticated_api(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path != "/api/health" and not path.startswith("/api/auth/"):
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        user = storage.get_session_user(_token_digest(token)) if token else None
+        if user is None:
+            return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        request.state.user = user
+    return await call_next(request)
 
 FTS_URL = "https://www.find-tender.service.gov.uk/api/1.0/ocdsReleasePackages"
 CF_URL = "https://www.contractsfinder.service.gov.uk/Published/Notices/OCDS/Search"
@@ -434,13 +498,23 @@ async def run_ingest_once() -> dict[str, Any]:
     normalized = []
     normalized.extend(add_buyer_geography(normalize(row, "Find a Tender")) for row in fts_rows if isinstance(row, dict))
     normalized.extend(add_buyer_geography(normalize(row, "Contracts Finder")) for row in cf_rows if isinstance(row, dict))
-    changes_before = storage.storage_stats()["change_events"]
+    stats_before = storage.storage_stats()
+    changes_before = stats_before["change_events"]
+    baseline_complete = storage.get_state("alerts_baseline_complete") == "true"
+    # Existing installations already have a history; only an empty fresh install
+    # needs a one-time baseline run that stores the catalogue without emailing it.
+    if not baseline_complete and stats_before["stored_records"] > 0:
+        baseline_complete = True
+        storage.set_state("alerts_baseline_complete", "true")
     newly_inserted: list[dict] = []
     records_processed = storage.store_records(normalized, newly_inserted=newly_inserted)
     duplicate_stats = storage.reconcile_duplicates()
-    alert_candidates = {storage.record_key(record): record for record in
-                        newly_inserted + storage.failed_alert_records()}
-    alert_result = await send_new_opportunity_alerts(list(alert_candidates.values()))
+    if not baseline_complete and normalized and not all(errors.values()):
+        storage.set_state("alerts_baseline_complete", "true")
+        alert_result = {"matched": 0, "sent": 0, "failed": 0, "baseline": True}
+    else:
+        alert_result = await send_new_opportunity_alerts(
+            newly_inserted, retry_deliveries=storage.failed_alert_deliveries())
     changes_detected = storage.storage_stats()["change_events"] - changes_before
     failed_sources = sum(error is not None for error in errors.values())
     status = "failed" if failed_sources == 2 else "partial" if failed_sources else "success"
@@ -617,8 +691,51 @@ def serialize_csv_rows(rows: list[dict]) -> str:
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "product": "Tender Radar", "version": app.version,
-            "storage": storage.storage_stats()}
+    return {"status": "ok", "product": "Tender Radar", "version": app.version}
+
+@app.get("/api/auth/session")
+async def auth_session(request: Request):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    user = storage.get_session_user(_token_digest(token)) if token else None
+    if user is None:
+        return JSONResponse({"detail": "Not signed in"}, status_code=401)
+    return {"user": user}
+
+@app.post("/api/auth/register", status_code=201)
+async def auth_register(data: AuthInput, response: Response):
+    configured_invite = os.getenv("REGISTRATION_INVITE_CODE", "").strip()
+    production = os.getenv("APP_ENV", "development").lower() in {"production", "prod"}
+    if production and not configured_invite:
+        raise HTTPException(status_code=503, detail="Account registration is not configured")
+    if configured_invite:
+        if not hmac.compare_digest(data.invite_code, configured_invite):
+            raise HTTPException(status_code=403, detail="Invitation code is invalid")
+    elif storage.user_count() > 0:
+        raise HTTPException(status_code=403, detail="Registration is closed")
+    user_id = str(uuid4())
+    try:
+        user = storage.create_user(user_id, data.email, _password_digest(data.password))
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="An account with that email already exists")
+    _set_session(response, user_id)
+    return {"user": user}
+
+@app.post("/api/auth/login")
+async def auth_login(data: AuthInput, response: Response):
+    user = storage.get_user_by_email(data.email)
+    if user is None or not _verify_password(data.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Email or password is incorrect")
+    _set_session(response, user["id"])
+    return {"user": {"id": user["id"], "email": user["email"]}}
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request, response: Response):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if token:
+        storage.delete_session(_token_digest(token))
+    response.delete_cookie(SESSION_COOKIE_NAME, path="/", httponly=True,
+                           secure=SESSION_COOKIE_SECURE, samesite="strict")
+    return {"signed_out": True}
 
 @app.get("/api/storage")
 async def storage_status():
@@ -643,31 +760,32 @@ async def alerts_status():
     return {**alert_configuration_status(), "deliveries": storage.alert_stats()}
 
 @app.get("/api/profiles")
-async def profiles_list():
-    return {"profiles": storage.list_profiles()}
+async def profiles_list(request: Request):
+    return {"profiles": storage.list_profiles(owner_id=request.state.user["id"])}
 
 @app.post("/api/profiles", status_code=201)
-async def profile_create(data: SearchProfileInput):
+async def profile_create(data: SearchProfileInput, request: Request):
     profile = data.dict()
     profile.update({"id": str(uuid4())})
-    return storage.save_profile(profile)
+    return storage.save_profile(profile, owner_id=request.state.user["id"])
 
 @app.put("/api/profiles/{profile_id}")
-async def profile_update(profile_id: str, data: SearchProfileInput):
-    if not storage.get_profile(profile_id):
+async def profile_update(profile_id: str, data: SearchProfileInput, request: Request):
+    owner_id = request.state.user["id"]
+    if not storage.get_profile(profile_id, owner_id=owner_id):
         raise HTTPException(status_code=404, detail="Search profile not found")
     profile = data.dict()
     profile["id"] = profile_id
-    return storage.save_profile(profile)
+    return storage.save_profile(profile, owner_id=owner_id)
 
 @app.delete("/api/profiles/{profile_id}", status_code=204)
-async def profile_delete(profile_id: str):
-    if not storage.delete_profile(profile_id):
+async def profile_delete(profile_id: str, request: Request):
+    if not storage.delete_profile(profile_id, owner_id=request.state.user["id"]):
         raise HTTPException(status_code=404, detail="Search profile not found")
 
 @app.get("/api/profiles/{profile_id}/opportunities")
-async def profile_opportunities(profile_id: str, refresh: bool = False):
-    profile = storage.get_profile(profile_id)
+async def profile_opportunities(profile_id: str, request: Request, refresh: bool = False):
+    profile = storage.get_profile(profile_id, owner_id=request.state.user["id"])
     if not profile:
         raise HTTPException(status_code=404, detail="Search profile not found")
     return await opportunities(services=",".join(profile.get("services") or []),
@@ -675,6 +793,48 @@ async def profile_opportunities(profile_id: str, refresh: bool = False):
         geography=profile.get("geography", "any"), buyer_geography=profile.get("buyer_geography", "any"),
         min_value=profile.get("min_value"), max_value=profile.get("max_value"),
         days=profile.get("days", 30), refresh=refresh)
+
+def _current_duplicate_map(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Add cross-feed duplicate links for feed rows not persisted by a search."""
+    result = storage.duplicate_map()
+    by_ocid: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        ocid = str(record.get("ocid") or "").strip().lower()
+        if ocid:
+            by_ocid.setdefault(ocid, []).append(record)
+    assigned: set[str] = set()
+    for ocid, group in by_ocid.items():
+        if len({item.get("source") for item in group}) > 1:
+            _add_current_duplicate_group(result, group, f"ocid:{ocid}", "shared_ocid", "confirmed")
+            assigned.update(storage.record_key(item) for item in group)
+
+    by_fingerprint: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for item in records:
+        key = storage.record_key(item)
+        if key in assigned:
+            continue
+        title = re.sub(r"\W+", " ", str(item.get("title") or "").lower()).strip()
+        buyer = re.sub(r"\W+", " ", str(item.get("buyer") or "").lower()).strip()
+        published = str(item.get("published") or "")
+        if len(title) >= 12 and buyer not in {"", "buyer not stated"} and published:
+            by_fingerprint.setdefault((title, buyer, published), []).append(item)
+    for fingerprint, group in by_fingerprint.items():
+        sources = [item.get("source") for item in group]
+        if len(set(sources)) > 1 and all(sources.count(source) == 1 for source in set(sources)):
+            digest = hashlib.sha256("|".join(fingerprint).encode()).hexdigest()[:20]
+            _add_current_duplicate_group(result, group, f"fingerprint:{digest}",
+                                         "exact_title_buyer_publication", "strong")
+    return result
+
+def _add_current_duplicate_group(result: dict[str, dict[str, Any]], group: list[dict[str, Any]],
+                                 canonical_id: str, method: str, strength: str) -> None:
+    links = [{"source": item.get("source"), "url": item.get("url"),
+              "record_id": item.get("id"), "title": item.get("title")} for item in group]
+    sources = sorted({str(item.get("source") or "unknown") for item in group})
+    for item in group:
+        result[storage.record_key(item)] = {"canonical_id": canonical_id,
+            "duplicate_match_method": method, "duplicate_match_strength": strength,
+            "duplicate_sources": sources, "source_links": links}
 
 @app.get("/api/opportunities")
 async def opportunities(
@@ -701,19 +861,16 @@ async def opportunities(
     cutoff = datetime.now(timezone.utc).date() - timedelta(days=days)
     results, seen = [], set()
     combined = [(rel, "Find a Tender") for rel in fts_releases] + [(rel, "Contracts Finder") for rel in cf_releases]
-    stored_records = []
-    for raw_release, provider in combined:
-        if isinstance(raw_release, dict):
-            record = normalize(raw_release, source=provider)
-            add_buyer_geography(record)
-            stored_records.append(record)
-    storage.store_records(stored_records)
-    storage.reconcile_duplicates()
-    duplicate_info_by_record = storage.duplicate_map()
+    current_records = []
     for rel, source in combined:
-        if not isinstance(rel, dict): continue
-        item = normalize(rel, source=source)
-        add_buyer_geography(item)
+        if isinstance(rel, dict):
+            item = normalize(rel, source=source)
+            add_buyer_geography(item)
+            current_records.append(item)
+    # Searches are read-only. Persisting here can make a later scheduled ingest
+    # miss the first-seen transition needed to send a qualification alert.
+    duplicate_info_by_record = _current_duplicate_map(current_records)
+    for item in current_records:
         # OCDS release IDs are unique only within their procurement process.
         # Cross-source duplicate key: prefer OCID where shared; otherwise use
         # normalized title, buyer, and publication date as a conservative fingerprint.
@@ -756,7 +913,7 @@ async def opportunities(
         "source_error": {"find_a_tender": CACHE["error"], "contracts_finder": CACHE.get("cf_error")},
         "terms_used": terms,
         "coverage_note": "Combined Find a Tender and Contracts Finder feed. Devolved-nation portals are not yet included.",
-        "stored_record_count": len(stored_records),
+        "stored_record_count": storage.storage_stats()["stored_records"],
     }
 
 @app.get("/api/export.csv")
