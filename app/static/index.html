@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tender Radar — Find the work worth bidding for</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar"><div class="brand"><span class="brand-mark">TR</span><span>Tender Radar</span></div><span class="beta">PRIVATE BETA · MVP</span></header>
+<main>
+<section class="hero">
+ <div class="eyebrow">PUBLIC CONTRACT OPPORTUNITIES, FILTERED FOR YOUR BUSINESS</div>
+ <h1>Find the work<br><em>worth bidding for.</em></h1>
+ <p>Search relevant UK public-sector tenders without trawling procurement portals. Start with facilities and property-maintenance services.</p>
+ <div class="hero-meta"><span>● Official Find a Tender feed</span><span>● No account or API key required</span><span>● Updated on demand</span></div>
+</section>
+<section class="workspace">
+ <aside class="filters">
+  <div class="section-label">YOUR OPPORTUNITY FILTER</div>
+  <h2>What work do you do?</h2>
+  <p class="muted">Choose services to find matching opportunities.</p>
+  <label class="check"><input type="checkbox" name="service" value="cleaning" checked> Commercial cleaning</label>
+  <label class="check"><input type="checkbox" name="service" value="grounds" checked> Grounds & landscaping</label>
+  <label class="check"><input type="checkbox" name="service" value="building" checked> Building maintenance</label>
+  <label class="check"><input type="checkbox" name="service" value="facilities" checked> Facilities management</label>
+  <label class="check"><input type="checkbox" name="service" value="electrical"> Electrical services</label>
+  <label class="check"><input type="checkbox" name="service" value="plumbing"> Plumbing & heating</label>
+  <section class="profile-box" aria-label="Saved customer profiles">
+   <hr><div class="section-label">SAVED SEARCH PROFILES</div>
+   <label class="field-label" for="profile-select">Your profiles</label>
+   <select id="profile-select" class="text-input"><option value="">New profile</option></select>
+   <div class="profile-actions"><button id="profile-load" class="outline" type="button">Load</button><button id="profile-new" class="quiet" type="button">New</button></div>
+   <label class="field-label" for="profile-name">Profile name</label>
+   <input id="profile-name" class="text-input" maxlength="80" placeholder="e.g. London cleaning work">
+   <label class="field-label" for="profile-email">Alert email</label>
+   <input id="profile-email" class="text-input" type="email" placeholder="you@company.co.uk">
+   <label class="check"><input id="profile-alerts" type="checkbox"> Email me new matches</label>
+   <p class="muted">Alerts also require SMTP to be configured by the app operator.</p>
+   <button id="profile-save" class="primary" type="button">Save profile <span>＋</span></button>
+   <button id="profile-delete" class="quiet" type="button">Delete selected profile</button>
+   <div id="profile-status" class="muted" role="status"></div>
+  </section>
+  <hr>
+  <label class="field-label" for="keywords">Additional keywords</label>
+  <input id="keywords" class="text-input" placeholder="e.g. school, housing association">
+  <label class="field-label" for="location">Buyer or location contains</label>
+  <input id="location" class="text-input" placeholder="e.g. London, Enfield">
+  <label class="field-label" for="geography">Delivery geography</label>
+  <select id="geography" class="text-input"><option value="any">Any / unknown</option><option value="london">Confirmed London delivery</option><option value="outside_london">Confirmed outside London</option><option value="unknown">Unknown delivery location</option></select>
+  <label class="field-label" for="buyer-geography">Buyer location</label>
+  <select id="buyer-geography" class="text-input"><option value="any">Any buyer location</option><option value="london">London buyer</option><option value="outside_london">Buyer outside London</option><option value="unknown">Unknown buyer location</option></select>
+  <label class="field-label" for="days">Published in</label>
+  <select id="days" class="text-input"><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30" selected>Last 30 days</option><option value="60">Last 60 days</option><option value="90">Last 90 days</option></select>
+  <button id="search" class="primary">Find opportunities <span>→</span></button>
+  <button id="reset" class="quiet">Reset filters</button>
+ </aside>
+ <section class="results">
+  <div class="results-head"><div><div class="section-label">LIVE OPPORTUNITY FEED</div><h2>Matching tenders</h2></div><button id="refresh" class="outline">↻ Refresh feed</button></div>
+  <div class="stats"><div class="stat"><strong id="count">—</strong><span>Matching opportunities</span></div><div class="stat"><strong id="updated">Not loaded</strong><span>Last retrieved</span></div><div class="stat"><strong>30 days</strong><span>Default search window</span></div></div>
+  <div class="toolbar"><span id="status">Ready to search official notices.</span><a id="csv" href="/api/export.csv">Export CSV ↓</a></div>
+  <div id="cards" class="cards"><div class="empty"><div class="empty-icon">⌕</div><h3>Your next contract could be here.</h3><p>Choose your services and search the latest notices.</p></div></div>
+  <div id="coverage" class="coverage"></div>
+ </section>
+</section>
+<section class="change-feed" aria-labelledby="change-feed-title">
+ <div class="change-feed-head"><div><div class="section-label">MONITORING HISTORY</div><h2 id="change-feed-title">Recent notice changes</h2></div><a href="/api/changes" target="_blank" rel="noopener">View change data</a></div>
+ <div id="change-events" class="change-events"><p class="muted">Loading recent changes…</p></div>
+</section>
+<section class="how"><div><div class="section-label">BUILT FOR SMALL CONTRACTORS</div><h2>Less searching.<br>More relevant work.</h2></div><div class="how-grid"><article><b>01</b><h3>Choose your services</h3><p>Tell Tender Radar what your business delivers.</p></article><article><b>02</b><h3>Filter the noise</h3><p>Find notices that mention your services and target locations.</p></article><article><b>03</b><h3>Act on the opportunity</h3><p>Open the original government notice and check its full details.</p></article></div></section>
+<footer><span>Tender Radar · MVP 0.1.0</span><span>Contains public sector information licensed under the Open Government Licence v3.0. <a href="https://www.find-tender.service.gov.uk/Developer/Documentation" target="_blank" rel="noreferrer">Source documentation</a>.</span></footer>
+</main>
+<script src="/app.js"></script>
+</body></html>

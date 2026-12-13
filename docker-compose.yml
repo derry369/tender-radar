@@ -1,0 +1,26 @@
+services:
+  tender-radar:
+    build: .
+    ports:
+      - "8001:8000"
+    volumes:
+      - tender-radar-data:/data
+    environment:
+      CACHE_TTL_SECONDS: 600
+      TENDER_RADAR_DB_PATH: /data/tender_radar.sqlite3
+      SCHEDULED_INGEST_ENABLED: "true"
+      INGEST_INTERVAL_SECONDS: 3600
+      EMAIL_ALERTS_ENABLED: ${EMAIL_ALERTS_ENABLED:-false}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      ALERT_SERVICES: ${ALERT_SERVICES:-cleaning,grounds,building,facilities}
+      ALERT_MIN_SCORE: ${ALERT_MIN_SCORE:-60}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_STARTTLS: ${SMTP_STARTTLS:-true}
+    restart: unless-stopped
+
+volumes:
+  tender-radar-data:
